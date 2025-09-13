@@ -122,9 +122,20 @@
     return [];
   }
 
+  function extractUrnFrom(el){
+    if (!el) return '';
+    const own = el.getAttribute('data-urn') || '';
+    if (own && /urn:li:comment:\(/.test(own)) return normalizeStoredKey(own);
+    const cand = el.querySelector('[data-urn*="comment"]');
+    if (cand){
+      const u = cand.getAttribute('data-urn') || '';
+      if (u) return normalizeStoredKey(u);
+    }
+    return '';
+  }
   function stableCommentKey(el){
-    const urn = el.getAttribute('data-urn');
-    if (urn) return normalizeStoredKey(urn);
+    const urn = extractUrnFrom(el);
+    if (urn) return urn;
     const cid = el.getAttribute('data-comment-id') || el.getAttribute('data-id') || el.id || '';
     return cid.trim();
   }

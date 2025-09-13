@@ -1,1 +1,3 @@
 debug/
+*.json
+.DS_Store

@@ -12,31 +12,32 @@
       'go view it: resources.theuntab.com',
       'see it now: resources.theuntab.com',
     ],
-    keywords: ['systems'],
+    keywords: ['systems', 'system'],
     maxRepliesPerRun: 2000, // fast test cap
     skipIfAlreadyReplied: true,
-    skipIfLiked: false,
+    skipIfLiked: true,
     likeAfterReply: true,
     requireLikeAsProcessed: false,
 
     // FAST delays (bump these up for production)
     delays: {
-      betweenActionsMs: [312, 615], // was [4000, 9000]
-      betweenRepliesMs: [969, 5557], // was [15000, 30000]
-      afterLoadMoreMs: [248, 496], // was [1500, 3000]
-      typingPerCharMs: [16, 45], // was [25, 60]
+      betweenActionsMs: [300, 800], // 0.3–0.8s for clicks/focus
+      betweenRepliesMs: [4000, 6500], // 4–6.5s pause between replies
+      afterLoadMoreMs: [500, 900], // pause after clicking "load more"
+      typingPerCharMs: [20, 45], // ~25–50ms/char (feels human but fast)
     },
-    dryRun: false,
-
     scroll: {
       viewportJumps: 2,
-      pauseMs: [290, 601],
-      maxScrollChunks: 242,
+      pauseMs: [600, 1000],
+      maxScrollChunks: 300,
     },
 
     // editor/submit robustness
     editorSettleMs: [255, 478], // short settle after typing
     submitGuardTimeoutMs: 2500, // max time to wait for editor/submit readiness
+    closeEditorsOnStart: true,
+    closeEditorBeforeEachReply: true,
+    dryRun: false,
   };
 
   // ================== STATE ==================
@@ -166,9 +167,21 @@
     return [];
   }
 
+  function extractUrnFrom(el) {
+    if (!el) return '';
+    const own = el.getAttribute('data-urn') || '';
+    if (own && /urn:li:comment:\(/.test(own)) return normalizeStoredKey(own);
+    const cand = el.querySelector('[data-urn*="comment"]');
+    if (cand) {
+      const u = cand.getAttribute('data-urn') || '';
+      if (u) return normalizeStoredKey(u);
+    }
+    return '';
+  }
   function stableCommentKey(el) {
-    const urn = el.getAttribute('data-urn');
-    if (urn) return normalizeStoredKey(urn);
+    // Prefer stable comment URNs anywhere inside the element
+    const urn = extractUrnFrom(el);
+    if (urn) return urn;
     const cid =
       el.getAttribute('data-comment-id') ||
       el.getAttribute('data-id') ||
@@ -219,6 +232,133 @@
       document.querySelectorAll('div[role="textbox"][contenteditable="true"]'),
     ).filter((n) => n.offsetParent !== null);
     return list[list.length - 1] || null;
+  }
+
+  function focusedEditor() {
+    const ae = document.activeElement;
+    if (!ae) return null;
+    if (ae.getAttribute && ae.getAttribute('contenteditable') === 'true') return ae;
+    const near = ae.closest && ae.closest('div[role="textbox"][contenteditable="true"]');
+    if (near && near.offsetParent !== null) return near;
+    return null;
+  }
+
+  // Prefer editor closest to the clicked comment to avoid typing in a stale editor
+  function findEditorNearComment(commentEl) {
+    const selectors = 'div[role="textbox"][contenteditable="true"]';
+    const scopes = [
+      commentEl,
+      commentEl.closest(
+        '.comments-comment-item, .feed-shared-comment, [role="comment"], [data-urn*="comment"]',
+      ),
+      commentEl.parentElement,
+    ].filter(Boolean);
+
+    for (const sc of scopes) {
+      const editors = Array.from(sc.querySelectorAll(selectors)).filter(
+        (n) => n.offsetParent !== null,
+      );
+      if (editors.length) return editors[editors.length - 1];
+    }
+
+    // Fallback: choose the visible editor with the smallest vertical distance
+    const all = Array.from(document.querySelectorAll(selectors)).filter(
+      (n) => n.offsetParent !== null,
+    );
+    if (!all.length) return null;
+    const crect = commentEl.getBoundingClientRect();
+    const cMid = crect.top + window.scrollY + crect.height / 2;
+    let best = null;
+    let bestDist = Infinity;
+    for (const ed of all) {
+      const r = ed.getBoundingClientRect();
+      const mid = r.top + window.scrollY + r.height / 2;
+      const d = Math.abs(mid - cMid);
+      if (d < bestDist) {
+        bestDist = d;
+        best = ed;
+      }
+    }
+    return best;
+  }
+
+  // Try to find the reply editor that clearly looks like a "reply" box for this comment
+  function findReplyEditorForComment(commentEl) {
+    const replyLikeEditorSel = [
+      'div[role="textbox"][contenteditable="true"][aria-label*="reply" i]',
+      'div[role="textbox"][contenteditable="true"][data-placeholder*="reply" i]',
+      'div[contenteditable="true"][aria-label*="reply" i]',
+      'div[contenteditable="true"][data-placeholder*="reply" i]',
+    ].join(', ');
+
+    // 1) Within the comment itself
+    let ed = commentEl.querySelector(replyLikeEditorSel);
+    if (ed && ed.offsetParent !== null) return ed;
+
+    // 2) In an immediately following sibling (some UIs insert reply box as adjacent sibling)
+    if (commentEl.nextElementSibling) {
+      ed = commentEl.nextElementSibling.querySelector(replyLikeEditorSel);
+      if (ed && ed.offsetParent !== null) return ed;
+    }
+
+    // 3) Within the nearest comment container's subtree
+    const scope = commentEl.closest(
+      '.comments-comment-item, .feed-shared-comment, [role="comment"], [data-urn*="comment"]',
+    );
+    if (scope) {
+      ed = scope.querySelector(replyLikeEditorSel);
+      if (ed && ed.offsetParent !== null) return ed;
+    }
+
+    // 4) Fallback: any visible reply-looking editor nearest to the comment
+    const candidates = Array.from(
+      document.querySelectorAll(replyLikeEditorSel),
+    ).filter((n) => n.offsetParent !== null);
+    if (!candidates.length) return null;
+    const crect = commentEl.getBoundingClientRect();
+    const cMid = crect.top + window.scrollY + crect.height / 2;
+    candidates.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      const da = Math.abs(ra.top + window.scrollY + ra.height / 2 - cMid);
+      const db = Math.abs(rb.top + window.scrollY + rb.height / 2 - cMid);
+      return da - db;
+    });
+    return candidates[0] || null;
+  }
+
+  async function clickReplyAndGetEditor(commentEl, timeoutMs) {
+    const replyBtn = findReplyButton(commentEl);
+    if (!replyBtn) return null;
+
+    // Optionally close any open editors first to force rebinding
+    if (CONFIG.closeEditorBeforeEachReply) {
+      await collapseAllEditors();
+    }
+
+    // Click and wait for a reply-looking editor that is associated/nearby
+    replyBtn.click();
+    const start = Date.now();
+    let editor = null;
+    while (!editor) {
+      if (Date.now() - start > timeoutMs) break;
+      editor = focusedEditor() || findReplyEditorForComment(commentEl) || findEditorNearComment(commentEl);
+      if (editor) break;
+      await sleep(60);
+    }
+    return editor;
+  }
+
+  async function waitForEditorNearComment(commentEl, timeoutMs) {
+    const start = Date.now();
+    let ed = focusedEditor() || findEditorNearComment(commentEl);
+    while (!ed) {
+      if (shouldStop) return null;
+      if (Date.now() - start > timeoutMs) return null;
+      await sleep(60);
+      ed = focusedEditor() || findEditorNearComment(commentEl);
+    }
+    return ed;
   }
   function findSubmitNear(editorEl) {
     const container =
@@ -310,28 +450,76 @@
     return true;
   }
 
+  // Attempt to close an open editor to avoid targeting it accidentally
+  async function closeEditor(editorEl) {
+    try {
+      const container =
+        editorEl.closest('.comments-comment-box, .comments-comment-card, form, .comments-comment-item') ||
+        document;
+      const cancel = Array.from(
+        container.querySelectorAll('button, [role="button"]')
+      ).find((b) => {
+        if (b.offsetParent === null) return false;
+        const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+        const a = (b.getAttribute('aria-label') || '').toLowerCase();
+        return t === 'cancel' || t.includes('cancel') || a.includes('cancel');
+      });
+      if (cancel) {
+        cancel.click();
+        await delay(CONFIG.delays.betweenActionsMs);
+        return;
+      }
+      // Fallback: send Escape
+      editorEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      editorEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', bubbles: true }));
+      await delay(CONFIG.delays.betweenActionsMs);
+    } catch {}
+  }
+
+  async function collapseAllEditors() {
+    const editors = Array.from(
+      document.querySelectorAll('div[role="textbox"][contenteditable="true"]'),
+    ).filter((n) => n.offsetParent !== null);
+    for (const ed of editors) {
+      await closeEditor(ed);
+    }
+  }
+
   // ========= FILTERS =========
-  function hasOwnReply(el) {
-    const blocks = el.querySelectorAll(
-      '[data-test-id*="reply"], .comments-comment-item--reply, [id*="reply-"]',
+  function replyBlocksUnder(el) {
+    // Capture likely reply containers under a comment
+    return el.querySelectorAll(
+      '[data-urn*="comment"], .comments-comment-item--reply, [id*="reply-"], li, article',
     );
+  }
+
+  function replyLooksLikeTemplate(block) {
+    const txt = (block.textContent || '').toLowerCase();
+    return (CONFIG.messageTemplates || []).some((t) =>
+      txt.includes(String(t || '').toLowerCase()),
+    );
+  }
+
+  function hasOwnReply(el) {
+    const blocks = replyBlocksUnder(el);
     for (const b of blocks) {
+      // author markers
       if (
-        b.querySelector(
-          '[aria-label^="You"], .comments-comment-item__main-content--own',
-        )
+        b.querySelector('[aria-label^="You"], .comments-comment-item__main-content--own')
       )
         return true;
       const meta = b.querySelector(
-        '[data-test-reusable-actor__meta], [data-test-reusable-actor__name]',
+        '[data-test-reusable-actor__meta], [data-test-reusable-actor__name]'
       );
       if (meta && /(^|\s)you(\s|$)/i.test(meta.textContent || '')) return true;
+      // template text fallback
+      if (replyLooksLikeTemplate(b)) return true;
     }
     return false;
   }
 
   // ================== MAIN ACTION ==================
-  async function replyAndMaybeLike(commentEl, key) {
+  async function replyAndMaybeLike(commentEl, key, attempt = 0) {
     try {
       commentEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       await delay(CONFIG.delays.betweenActionsMs);
@@ -353,11 +541,70 @@
       await delay(CONFIG.delays.betweenActionsMs);
       if (!(await waitWhilePausedOrStopped())) return false;
 
-      // Editor + type
-      const editor = activeEditor();
+      // Editor + type: click reply and capture the reply-looking editor for this comment
+      let editor = await clickReplyAndGetEditor(commentEl, CONFIG.submitGuardTimeoutMs);
       if (!editor) {
-        log('Reply editor not found', 'error');
+        log('Reply editor not found after clicking; marking as processed to avoid loop', 'error');
+        persistKey(stableCommentKey(commentEl));
         return false;
+      }
+      // If we can detect a mismatch, try once more to rebind by closing and re-clicking
+      const targetKey = stableCommentKey(commentEl);
+      const ownerComment = editor.closest(
+        '[data-urn*="comment"], [data-comment-id], [data-id*="comment"], div[role="comment"], .comments-comment-item, .feed-shared-comment',
+      );
+      let ownerKey = ownerComment ? stableCommentKey(ownerComment) : '';
+      if (ownerKey && processedSet.has(ownerKey) && ownerKey !== targetKey) {
+        if (attempt < 1) {
+          log('Editor bound to already-processed comment; retrying rebind…');
+          await closeEditor(editor);
+          await delay(CONFIG.delays.betweenActionsMs);
+          const rb = findReplyButton(commentEl);
+          if (rb) rb.click();
+          await delay(CONFIG.delays.betweenActionsMs);
+          editor = await waitForEditorNearComment(commentEl, CONFIG.submitGuardTimeoutMs);
+        } else {
+          log('Editor bound to already-processed comment; skipping to avoid duplicate');
+          persistKey(targetKey);
+          return false;
+        }
+      }
+      // Recompute owner after possible rebind
+      {
+        const oc = editor?.closest(
+          '[data-urn*="comment"], [data-comment-id], [data-id*="comment"], div[role="comment"], .comments-comment-item, .feed-shared-comment',
+        );
+        const ok2 = oc ? stableCommentKey(oc) : ownerKey;
+        if (ok2 && processedSet.has(ok2) && ok2 !== targetKey && attempt < 1) {
+          log('Editor still bound to processed comment after rebind; skipping');
+          persistKey(targetKey);
+          return false;
+        }
+        // update ownerKey for subsequent logic
+        if (ok2) ownerKey = ok2;
+      }
+      if (ownerKey && targetKey && ownerKey !== targetKey && attempt < 1) {
+        log('Editor appears bound elsewhere; retrying rebind…');
+        await closeEditor(editor);
+        await delay(CONFIG.delays.betweenActionsMs);
+        // Re-click reply to force focus
+        const rb = findReplyButton(commentEl);
+        if (rb) rb.click();
+        await delay(CONFIG.delays.betweenActionsMs);
+        editor = await waitForEditorNearComment(commentEl, CONFIG.submitGuardTimeoutMs);
+      }
+      // Final mismatch guard before typing
+      {
+        const oc = editor?.closest(
+          '[data-urn*="comment"], [data-comment-id], [data-id*="comment"], div[role="comment"], .comments-comment-item, .feed-shared-comment',
+        );
+        const ok3 = oc ? stableCommentKey(oc) : ownerKey;
+        if (ok3 && ok3 !== targetKey && processedSet.has(ok3)) {
+          log('Final check: editor bound to processed comment; skipping to avoid duplicate');
+          persistKey(targetKey);
+          return false;
+        }
+        if (ok3) ownerKey = ok3;
       }
 
       const message = pick(CONFIG.messageTemplates);
@@ -425,12 +672,17 @@
         }
       }
 
-      // Persist
+      // Persist both intended and detected keys to avoid loops and duplicates
       if (
         !CONFIG.requireLikeAsProcessed ||
         (CONFIG.requireLikeAsProcessed && isLiked(findLikeButton(commentEl)))
       ) {
+        const ownerComment = editor.closest(
+          '[data-urn*="comment"], [data-comment-id], [data-id*="comment"], div[role="comment"], .comments-comment-item, .feed-shared-comment',
+        );
+        const realKey = ownerComment ? stableCommentKey(ownerComment) : '';
         persistKey(key);
+        if (realKey && realKey !== key) persistKey(realKey);
       }
 
       return true;
@@ -468,6 +720,10 @@
     shouldStop = false;
 
     try {
+      if (CONFIG.closeEditorsOnStart) {
+        log('Pre-clean: collapsing any open editors');
+        await collapseAllEditors();
+      }
       progress.processed = Array.from(processedSet);
       saveProgress(progress);
 
@@ -583,6 +839,29 @@
       log(`This run replied: ${repliedThisRun}`);
       return { postKey: k, processedTotal: processedSet.size, repliedThisRun };
     },
+    debugEditors() {
+      const editors = Array.from(
+        document.querySelectorAll('div[role="textbox"][contenteditable="true"]'),
+      ).filter((n) => n.offsetParent !== null);
+      const list = editors.map((ed) => {
+        const aria = (ed.getAttribute('aria-label') || '').trim();
+        const ph = (ed.getAttribute('data-placeholder') || '').trim();
+        const owner = ed.closest(
+          '[data-urn*="comment"], [data-comment-id], [data-id*="comment"], div[role="comment"], .comments-comment-item, .feed-shared-comment',
+        );
+        const key = owner ? stableCommentKey(owner) : '';
+        const rect = ed.getBoundingClientRect();
+        return {
+          aria,
+          placeholder: ph,
+          ownerKey: key,
+          top: Math.round(rect.top + window.scrollY),
+          height: Math.round(rect.height),
+        };
+      });
+      console.table?.(list);
+      return list;
+    },
     start() {
       if (!running) {
         repliedThisRun = 0;
@@ -599,7 +878,7 @@
 
   // ================== START ==================
   log(
-    'Loaded. Controls: liReply.start() / liReply.pause() / liReply.stop() / liReply.setMax(n) / liReply.setKeywords([...]) / liReply.stats()  (P=Pause, S=Stop)',
+    'Loaded. Controls: liReply.start() / liReply.pause() / liReply.stop() / liReply.setMax(n) / m / liReply.stats()  (P=Pause, S=Stop)',
   );
   log(
     `Target keywords: ${CONFIG.keywords.join(', ')}  |  Per-run cap: ${
