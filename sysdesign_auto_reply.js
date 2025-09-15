@@ -22,7 +22,7 @@
     // FAST delays (bump these up for production)
     delays: {
       betweenActionsMs: [300, 800], // 0.3–0.8s for clicks/focus
-      betweenRepliesMs: [4000, 6500], // 4–6.5s pause between replies
+      betweenRepliesMs: [1000, 3500], // 1–3.5s pause between replies
       afterLoadMoreMs: [500, 900], // pause after clicking "load more"
       typingPerCharMs: [20, 45], // ~25–50ms/char (feels human but fast)
     },
