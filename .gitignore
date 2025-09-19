@@ -2,3 +2,8 @@ debug/
 *.json
 .DS_Store
 *.csv
+backfill_job.js
+sysdesign_auto_reply.js
+backfill_sysdesign.js
+*.py
+job_auto_reply.js
